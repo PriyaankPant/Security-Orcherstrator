@@ -101,6 +101,6 @@ The repo root is Vercel-ready (`vercel.json`, `api/index.py`, root `requirements
 
 1. vercel.com/new -> import `PriyaankPant/Security-Orcherstrator` (Framework preset: Other, Root Directory: repo root).
 2. Settings -> Environment Variables: `OPENROUTER_API_KEY` (secret), `OPENROUTER_MODEL=nvidia/nemotron-3.5-lightning`, `LLM_PROVIDER=openrouter`.
-3. Deploy. Open the URL; the dashboard is served at `/`.
+3. Deploy. Open the URL; the dashboard is served at `/`. Live deployment: https://security-orchestrator-umber.vercel.app
 
 Serverless notes: the V1/V2 mode is held in the browser and sent with each request (`POST /api/ui/query`), so no `.env` editing is needed; the DB and audit file live in `/tmp` (per instance); the audit feed in the UI is built from each response. A per-instance rate limit (`RATE_LIMIT_PER_MIN`, default 30 on Vercel) protects the API key. Turn on Vercel Deployment Protection if the URL should not be public.
