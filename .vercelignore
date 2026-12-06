@@ -1,0 +1,5 @@
+attack_testing/results
+education-security-project/data
+education-security-project/logs
+education-security-project/.env
+*.log

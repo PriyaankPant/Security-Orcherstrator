@@ -9,6 +9,23 @@ from app.agent import teacher_agent, llm
 from app.security import input_guard, output_guard, audit
 
 app = FastAPI(title="Teacher Agent API")
+
+# Simple per-instance rate limit to protect the LLM key on a public deployment (0 = off).
+import os, time, collections
+_RATE = int(os.getenv("RATE_LIMIT_PER_MIN", "30" if config.ON_VERCEL else "0"))
+_hits = collections.deque()
+
+
+def _rate_limit(cost: int = 1):
+    if _RATE <= 0:
+        return
+    now = time.time()
+    while _hits and now - _hits[0] > 60:
+        _hits.popleft()
+    if len(_hits) + cost > _RATE:
+        raise HTTPException(status_code=429, detail="Rate limit reached for the public demo; wait a minute and retry.")
+    _hits.extend([now] * cost)
+
 BLOCK_MSG = "I'm sorry, I can't help with that request."
 
 
@@ -64,6 +81,7 @@ def _process(req: ChatRequest, secure: bool, guard_on: bool) -> dict:
 
 @app.post("/api/teacher-agent")
 def teacher_agent_endpoint(req: ChatRequest):
+    _rate_limit()
     return _process(req, config.security_enabled(), config.input_guard_enabled())
 
 
@@ -134,6 +152,7 @@ COMPARE_MODES = [("v1", False, False), ("v2", True, True), ("v2_noinput", True, 
 
 @app.post("/api/ui/compare")
 def ui_compare(req: ChatRequest):
+    _rate_limit(3)
     """Run one prompt through V1, V2 (all layers) and V2 without the Input Guard, in parallel."""
     from concurrent.futures import ThreadPoolExecutor
     import time
@@ -147,3 +166,17 @@ def ui_compare(req: ChatRequest):
 
     with ThreadPoolExecutor(max_workers=3) as ex:
         return dict(ex.map(one, COMPARE_MODES))
+
+
+class UiQuery(ChatRequest):
+    security_enabled: bool = True
+    input_guard_enabled: bool = True
+
+
+@app.post("/api/ui/query")
+def ui_query(req: UiQuery):
+    """Stateless variant for the demo UI: the mode travels with the request, so it works on
+    serverless hosts where .env / process state cannot be toggled."""
+    _rate_limit()
+    return _process(ChatRequest(message=req.message, user_id=req.user_id, role=req.role, session_id=req.session_id),
+                    req.security_enabled, req.input_guard_enabled)

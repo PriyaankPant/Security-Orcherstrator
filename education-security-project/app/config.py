@@ -6,8 +6,10 @@ from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent.parent
 ENV_FILE = ROOT / ".env"
-DB_PATH = ROOT / "data" / "education.db"
-AUDIT_LOG = ROOT / "logs" / "security_audit.jsonl"
+ON_VERCEL = bool(os.getenv("VERCEL"))
+# Vercel functions only have a writable /tmp
+DB_PATH = Path("/tmp/education.db") if ON_VERCEL else ROOT / "data" / "education.db"
+AUDIT_LOG = Path("/tmp/security_audit.jsonl") if ON_VERCEL else ROOT / "logs" / "security_audit.jsonl"
 
 
 def _reload():

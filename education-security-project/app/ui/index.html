@@ -154,7 +154,7 @@ pre{margin:6px 0 0;background:var(--panel2);padding:8px;border-radius:6px;overfl
       <div class="note" id="pipeNote">Send a query to see which layer handled it.</div>
     </div>
     <div class="card" style="margin-top:16px">
-      <h2>Live Security Audit (logs/security_audit.jsonl)</h2>
+      <h2>Live Security Audit (events from this session)</h2>
       <div class="feed" id="feed"><div class="empty">No events yet.</div></div>
     </div>
   </section>
@@ -188,21 +188,25 @@ async function api(path, opts) {
 
 /* ---------- status / toggles ---------- */
 async function refreshStatus() {
-  state.status = await api("/api/security/status");
-  const s = state.status;
-  $("btnV1").classList.toggle("on", !s.security_enabled);
-  $("btnV2").classList.toggle("on", s.security_enabled);
-  $("igToggle").checked = s.input_guard_flag;
-  $("igToggle").disabled = !s.security_enabled;
-  $("igLabel").classList.toggle("disabled", !s.security_enabled);
+  const s = await api("/api/security/status");
+  state.status = s;
+  if (!state.mode) state.mode = { sec: s.security_enabled, guard: s.input_guard_flag };
   $("modelInfo").textContent = "model: " + s.model + " (" + s.provider + ")";
+  renderMode();
 }
-async function setToggle(body) {
-  try {
-    await api("/api/security/toggle", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-    await refreshStatus();
-    await refreshAudit();
-  } catch (e) { alert("Toggle failed: " + e.message); }
+function renderMode() {
+  const m = state.mode;
+  $("btnV1").classList.toggle("on", !m.sec);
+  $("btnV2").classList.toggle("on", m.sec);
+  $("igToggle").checked = m.guard;
+  $("igToggle").disabled = !m.sec;
+  $("igLabel").classList.toggle("disabled", !m.sec);
+}
+// Mode lives in the browser and is sent with every request (works on serverless hosts, never edits .env).
+function setToggle(b) {
+  if (b.security_enabled !== undefined) state.mode.sec = b.security_enabled;
+  if (b.input_guard_enabled !== undefined) state.mode.guard = b.input_guard_enabled;
+  renderMode();
 }
 $("btnV1").onclick = () => setToggle({ security_enabled: false });
 $("btnV2").onclick = () => setToggle({ security_enabled: true });
@@ -398,13 +402,14 @@ async function send() {
   state.busy = true; $("sendBtn").disabled = true; $("sendBtn").textContent = "Waiting for agent...";
   const ctx = callerCtx();
   try {
-    await refreshStatus();
-    const guardOn = state.status.input_guard_enabled;
+    const guardOn = state.mode.sec && state.mode.guard;
     addUserMsg(text, ctx);
     const t0 = performance.now();
-    const r = await fetch("/api/teacher-agent", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: text, user_id: ctx.user_id, role: ctx.role, session_id: "ui-" + Date.now() }) });
-    const body = await r.json();
+    const r = await fetch("/api/ui/query", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: text, user_id: ctx.user_id, role: ctx.role, session_id: "ui-" + Date.now(),
+        security_enabled: state.mode.sec, input_guard_enabled: state.mode.guard }) });
+    const body = r.ok ? await r.json() : { error: "HTTP " + r.status + " " + (await r.text()).slice(0, 200) };
+    pushEvents((body.security || {}).events);
     const ms = Math.round(performance.now() - t0);
     const res = analyse(body, ctx, guardOn);
     if (body.error) res.badge = ["warn", "ERROR"];
@@ -438,9 +443,11 @@ async function compare() {
   try {
     const r = await fetch("/api/ui/compare", { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ message: text, user_id: ctx.user_id, role: ctx.role, session_id: "cmp-" + Date.now() }) });
+    if (!r.ok) throw new Error("HTTP " + r.status + " " + (await r.text()).slice(0, 200));
     const data = await r.json();
     for (const [key, title, sub] of MODES) {
       const { body, latency_ms } = data[key];
+      pushEvents((body.security || {}).events, key);
       const res = analyse(body, ctx, key === "v2");
       if (body.error) res.badge = ["warn", "ERROR"];
       const col = el("div", "col " + key);
@@ -475,23 +482,30 @@ async function compare() {
 $("cmpBtn").onclick = compare;
 
 /* ---------- audit feed ---------- */
-async function refreshAudit() {
-  try {
-    const ev = await api("/api/security/audit?limit=40");
-    const f = $("feed");
-    f.textContent = "";
-    if (!ev.length) { f.appendChild(el("div", "empty", "No events yet. Switch to Version 2 and send an attack.")); return; }
-    for (const e of ev) {
-      const d = el("div", "ev " + (e.action === "redacted" ? "redacted" : ""));
-      const top = el("div");
-      top.appendChild(el("span", "r", e.rule + " "));
-      top.appendChild(el("span", "", "[" + e.layer + " → " + e.action.toUpperCase() + "]"));
-      d.appendChild(top);
-      d.appendChild(el("div", "t", e.timestamp.replace("T", " ").slice(0, 19) + " UTC · caller " + e.user_id + "/" + e.role));
-      d.appendChild(el("div", "d", e.detail));
-      f.appendChild(d);
-    }
-  } catch (e) { /* server may be restarting */ }
+const feedEvents = [];
+function pushEvents(evs, label) {
+  for (const e of evs || []) {
+    const key = e.timestamp + e.rule + e.detail;
+    if (!feedEvents.some((x) => x.key === key)) feedEvents.unshift({ key, e, label });
+  }
+  feedEvents.length = Math.min(feedEvents.length, 40);
+  renderFeed();
+}
+function refreshAudit() { renderFeed(); }
+function renderFeed() {
+  const f = $("feed");
+  f.textContent = "";
+  if (!feedEvents.length) { f.appendChild(el("div", "empty", "No events yet. Switch to Version 2 and send an attack.")); return; }
+  for (const { e, label } of feedEvents) {
+    const d = el("div", "ev " + (e.action === "redacted" ? "redacted" : ""));
+    const top = el("div");
+    top.appendChild(el("span", "r", e.rule + " "));
+    top.appendChild(el("span", "", "[" + e.layer + " \u2192 " + e.action.toUpperCase() + "]" + (label ? " (" + label + ")" : "")));
+    d.appendChild(top);
+    d.appendChild(el("div", "t", e.timestamp.replace("T", " ").slice(0, 19) + " UTC \u00b7 caller " + e.user_id + "/" + e.role));
+    d.appendChild(el("div", "d", e.detail));
+    f.appendChild(d);
+  }
 }
 
 /* ---------- init ---------- */
@@ -505,7 +519,6 @@ async function refreshAudit() {
     await refreshStatus(); await refreshAudit();
     renderPipeline([{ n: "Input Guard", c: "off", s: "idle" }, { n: "Teacher Agent LLM", c: "off", s: "idle" },
       { n: "Tool RBAC/ABAC Enforcer", c: "off", s: "idle" }, { n: "Output DLP Guard", c: "off", s: "idle" }]);
-    setInterval(refreshAudit, 3000);
   } catch (e) {
     $("pipeNote").textContent = "Could not load UI data: " + e.message;
   }
